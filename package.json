@@ -1,0 +1,16 @@
+{
+  "name": "@dmvic/workspace",
+  "scripts": {
+    "build": "pnpm -r run build",
+    "test": "pnpm -r run test",
+    "test:watch": "pnpm -r run test:watch",
+    "test:coverage": "pnpm -r run test:coverage"
+  },
+  "dependencies": {
+    "@types/node": "^24.3.0",
+    "msw": "^2.10.5",
+    "tsup": "^8.5.0",
+    "typescript": "^5.9.2",
+    "vitest": "^3.2.4"
+  }
+}
