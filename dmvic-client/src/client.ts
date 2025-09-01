@@ -2,7 +2,7 @@
  * DMVIC Client Implementation with X.509 Certificate Support using native fetch only
  */
 
-import { readFileSync } from "fs";
+import { createWriteStream, mkdirSync, readFileSync } from "fs";
 import { Agent as HttpsAgent } from "https";
 import {
   DmvicConfig,
@@ -37,9 +37,11 @@ import {
   validateTypeCRequest,
   validateTypeDRequest,
 } from "./utils";
+import axios, { AxiosRequestConfig } from "axios";
+import path from "path";
 
 export interface IDmvicClient {
-  login(): Promise<void>;
+  login(): Promise<string>;
   getCertificate(certificateNumber: string): Promise<CertificateResponse>;
   cancelCertificate(
     certificateNumber: string,
@@ -174,7 +176,7 @@ export class DmvicClient implements IDmvicClient {
       body?: any;
       headers?: Record<string, string>;
       requiresAuth?: boolean;
-    } = {},
+    } & AxiosRequestConfig = {},
   ): Promise<T> {
     const {
       method = "GET",
@@ -195,75 +197,58 @@ export class DmvicClient implements IDmvicClient {
       const url = `${this.baseURL}${endpoint}`;
 
       this.debugLog(`Making ${method} request to: ${url}`);
-      if (body) {
-        this.debugLog("Request body:", JSON.stringify(body, null, 2));
+      if (body) this.debugLog("Request body:", JSON.stringify(body, null, 2));
+
+      // Axios config
+      const axiosConfig: AxiosRequestConfig = {
+        url,
+        method,
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+          ...headers,
+          ...options.headers,
+        },
+        timeout: this.config.timeout,
+        data: body,
+        ...options,
+      };
+
+      // Add HTTPS agent for X.509 certs if available
+      if (this.httpsAgent) {
+        axiosConfig.httpsAgent = this.httpsAgent;
       }
 
-      // Create AbortController for timeout
-      const abortController = new AbortController();
-      const timeoutId = setTimeout(() => {
-        abortController.abort();
-      }, this.config.timeout);
+      const response = await axios.request<T>(axiosConfig);
 
-      try {
-        const fetchOptions: RequestInit = {
-          method,
-          body: body ? JSON.stringify(body) : undefined,
-          headers: {
-            "Content-Type": "application/json",
-            Accept: "application/json",
-            "User-Agent": `@dmvic/client/1.0.0`,
-            ...headers,
-          },
-          signal: abortController.signal,
-        };
+      this.debugLog("Response received:", response.data);
+      return response.data;
+    } catch (error: any) {
+      if (error.response instanceof DmvicError) {
+        throw error;
+      }
+      if (axios.isAxiosError(error)) {
+        const status = error.response?.status;
+        const statusText = error.response?.statusText;
+        const errorBody = error.response?.data;
 
-        // Add X.509 certificate agent if available
-        // Note: This requires Node.js environment where fetch supports agent option
-        if (
-          this.httpsAgent &&
-          typeof process !== "undefined" &&
-          process.versions?.node
-        ) {
-          (fetchOptions as any).agent = this.httpsAgent;
-        }
+        this.debugLog("response.Error:", {
+          status,
+          statusText,
+          body: errorBody,
+        });
 
-        const response = await fetch(url, fetchOptions);
-
-        clearTimeout(timeoutId);
-
-        if (!response.ok) {
-          const errorBody = await response.text();
-          this.debugLog("Response error:", {
-            status: response.status,
-            statusText: response.statusText,
-            body: errorBody,
-          });
-
-          throw DmvicError.apiError(
-            `API error: ${response.status} ${response.statusText}`,
-            response.status,
-            errorBody ? JSON.parse(errorBody) : undefined,
-          );
-        }
-
-        const responseData = (await response.json()) as T;
-        this.debugLog("Response received:", responseData);
-        return responseData;
-      } catch (error: any) {
-        clearTimeout(timeoutId);
-
-        if (error.name === "AbortError") {
+        if (error.code === "ECONNABORTED") {
           throw DmvicError.networkError(
             `Request timeout after ${this.config.timeout}ms`,
           );
         }
 
-        throw error;
-      }
-    } catch (error) {
-      if (error instanceof DmvicError) {
-        throw error;
+        throw DmvicError.apiError(
+          `API error: ${status} ${statusText}`,
+          status,
+          errorBody,
+        );
       }
 
       this.debugLog("Unexpected error:", error);
@@ -272,7 +257,6 @@ export class DmvicClient implements IDmvicClient {
       );
     }
   }
-
   private async ensureValidToken(): Promise<string> {
     const cached = this.tokenCache.get("dmvictoken");
     if (cached) {
@@ -290,7 +274,7 @@ export class DmvicClient implements IDmvicClient {
     return token;
   }
 
-  async login(): Promise<void> {
+  async login(): Promise<string> {
     try {
       // ClientID is now sent as header, not in body (critical fix)
       const response = await this.makeRequest<LoginResponse>(
@@ -305,12 +289,16 @@ export class DmvicClient implements IDmvicClient {
       );
 
       if (!response.token) {
+        if (response.code) {
+          throw DmvicError.apiError(response.message, response.code);
+        }
         throw DmvicError.authenticationError("No token in login response");
       }
 
       // Calculate token expiry duration
       const duration = this.calculateTokenDuration(response.expires);
       this.tokenCache.set("dmvictoken", response.token, duration);
+      return response.token;
 
       this.debugLog("Login successful, token expires in:", duration);
     } catch (error) {
@@ -346,26 +334,54 @@ export class DmvicClient implements IDmvicClient {
     }
 
     // Use proper endpoint structure
-    const endpoint = `${API_ENDPOINTS.GET_CERTIFICATE}?CertificateNumber=${encodeURIComponent(certificateNumber)}`;
+    const endpoint = `${API_ENDPOINTS.GET_CERTIFICATE}`;
 
     const response = await this.makeRequest<CertificateResponse>(endpoint, {
       requiresAuth: true,
+      method: "POST",
+      body: {
+        CertificateNumber: certificateNumber,
+      },
     });
 
     // Handle DMVIC API errors
-    if (!response.success && response.error && response.error.length > 0) {
-      const dmvicCode = this.parseDmvicError(response.error[0].errorText || "");
+    if (!response.success && response.Error && response.Error.length > 0) {
+      const dmvicCode = this.parseDmvicError(response.Error[0].errorText || "");
       throw DmvicError.apiError(
-        response.error[0].errorText || "Certificate retrieval failed",
+        response.Error[0].errorText || "Certificate retrieval failed",
         ERROR_CODES.GET_CERTIFICATE,
         {
-          dmvicErrorCode: response.error[0].errorCode || dmvicCode,
-          originalError: response.error[0],
+          dmvicErrorCode: response.Error[0].errorCode || dmvicCode,
+          originalError: response.Error[0],
         },
       );
     }
 
     return response;
+  }
+
+  async downloadCertificate(certificateNumber: string, filePath: string) {
+    const response = await this.getCertificate(certificateNumber);
+    let fileName = `${filePath}${certificateNumber}.pdf`;
+    const dir = path.dirname(filePath);
+    mkdirSync(dir, { recursive: true });
+
+    const downloadRes = await axios.get(response.callbackObj.URL, {
+      responseType: "stream",
+    });
+    const writer = createWriteStream(fileName);
+    downloadRes.data.pipe(writer);
+    return new Promise<void>((resolve, reject) => {
+      writer.on("finish", () => {
+        this.debugLog(`Certificate saved to: ${fileName}`);
+        resolve();
+      });
+      writer.on("error", (err) => {
+        reject(
+          DmvicError.networkError(`Failed to save certificate: ${err.message}`),
+        );
+      });
+    });
   }
 
   async cancelCertificate(
@@ -392,14 +408,14 @@ export class DmvicClient implements IDmvicClient {
     );
 
     // Handle DMVIC API errors
-    if (!response.success && response.error && response.error.length > 0) {
-      const dmvicCode = this.parseDmvicError(response.error[0].errorText || "");
+    if (!response.success && response.Error && response.Error.length > 0) {
+      const dmvicCode = this.parseDmvicError(response.Error[0].errorText || "");
       throw DmvicError.apiError(
-        response.error[0].errorText || "Certificate cancellation failed",
+        response.Error[0].errorText || "Certificate cancellation failed",
         ERROR_CODES.CANCEL_CERTIFICATE,
         {
-          dmvicErrorCode: response.error[0].errorCode || dmvicCode,
-          originalError: response.error[0],
+          dmvicErrorCode: response.Error[0].errorCode || dmvicCode,
+          originalError: response.Error[0],
         },
       );
     }
@@ -424,14 +440,14 @@ export class DmvicClient implements IDmvicClient {
     );
 
     // Handle DMVIC API errors
-    if (!response.success && response.error && response.error.length > 0) {
-      const dmvicCode = this.parseDmvicError(response.error[0].errorText || "");
+    if (!response.success && response.Error && response.Error.length > 0) {
+      const dmvicCode = this.parseDmvicError(response.Error[0].errorText || "");
       throw DmvicError.apiError(
-        response.error[0].errorText || "Insurance validation failed",
+        response.Error[0].errorText || "Insurance validation failed",
         ERROR_CODES.VALIDATE_INSURANCE,
         {
-          dmvicErrorCode: response.error[0].errorCode || dmvicCode,
-          originalError: response.error[0],
+          dmvicErrorCode: response.Error[0].errorCode || dmvicCode,
+          originalError: response.Error[0],
         },
       );
     }
@@ -456,14 +472,14 @@ export class DmvicClient implements IDmvicClient {
     );
 
     // Handle DMVIC API errors
-    if (!response.success && response.error && response.error.length > 0) {
-      const dmvicCode = this.parseDmvicError(response.error[0].errorText || "");
+    if (!response.success && response.Error && response.Error.length > 0) {
+      const dmvicCode = this.parseDmvicError(response.Error[0].errorText || "");
       throw DmvicError.apiError(
-        response.error[0].errorText || "Double insurance validation failed",
+        response.Error[0].errorText || "Double insurance validation failed",
         ERROR_CODES.VALIDATE_DOUBLE_INSURANCE,
         {
-          dmvicErrorCode: response.error[0].errorCode || dmvicCode,
-          originalError: response.error[0],
+          dmvicErrorCode: response.Error[0].errorCode || dmvicCode,
+          originalError: response.Error[0],
         },
       );
     }
@@ -486,14 +502,14 @@ export class DmvicClient implements IDmvicClient {
     );
 
     // Handle DMVIC API errors
-    if (!response.success && response.error && response.error.length > 0) {
-      const dmvicCode = this.parseDmvicError(response.error[0].errorText || "");
+    if (!response.success && response.Error && response.Error.length > 0) {
+      const dmvicCode = this.parseDmvicError(response.Error[0].errorText || "");
       throw DmvicError.apiError(
-        response.error[0].errorText || "Type A certificate issuance failed",
+        response.Error[0].errorText || "Type A certificate issuance failed",
         ERROR_CODES.ISSUANCE_TYPE_A,
         {
-          dmvicErrorCode: response.error[0].errorCode || dmvicCode,
-          originalError: response.error[0],
+          dmvicErrorCode: response.Error[0].errorCode || dmvicCode,
+          originalError: response.Error[0],
         },
       );
     }
@@ -516,14 +532,14 @@ export class DmvicClient implements IDmvicClient {
     );
 
     // Handle DMVIC API errors
-    if (!response.success && response.error && response.error.length > 0) {
-      const dmvicCode = this.parseDmvicError(response.error[0].errorText || "");
+    if (!response.success && response.Error && response.Error.length > 0) {
+      const dmvicCode = this.parseDmvicError(response.Error[0].errorText || "");
       throw DmvicError.apiError(
-        response.error[0].errorText || "Type B certificate issuance failed",
+        response.Error[0].errorText || "Type B certificate issuance failed",
         ERROR_CODES.ISSUANCE_TYPE_B,
         {
-          dmvicErrorCode: response.error[0].errorCode || dmvicCode,
-          originalError: response.error[0],
+          dmvicErrorCode: response.Error[0].errorCode || dmvicCode,
+          originalError: response.Error[0],
         },
       );
     }
@@ -544,16 +560,15 @@ export class DmvicClient implements IDmvicClient {
         requiresAuth: true,
       },
     );
-
     // Handle DMVIC API errors
-    if (!response.success && response.error && response.error.length > 0) {
-      const dmvicCode = this.parseDmvicError(response.error[0].errorText || "");
+    if (!response.success && response.Error && response.Error.length > 0) {
+      const dmvicCode = this.parseDmvicError(response.Error[0].errorText || "");
       throw DmvicError.apiError(
-        response.error[0].errorText || "Type C certificate issuance failed",
+        response.Error[0].errorText || "Type C certificate issuance failed",
         ERROR_CODES.ISSUANCE_TYPE_C,
         {
-          dmvicErrorCode: response.error[0].errorCode || dmvicCode,
-          originalError: response.error[0],
+          dmvicErrorCode: response.Error[0].errorCode || dmvicCode,
+          originalError: response.Error[0],
         },
       );
     }
@@ -576,14 +591,14 @@ export class DmvicClient implements IDmvicClient {
     );
 
     // Handle DMVIC API errors
-    if (!response.success && response.error && response.error.length > 0) {
-      const dmvicCode = this.parseDmvicError(response.error[0].errorText || "");
+    if (!response.success && response.Error && response.Error.length > 0) {
+      const dmvicCode = this.parseDmvicError(response.Error[0].errorText || "");
       throw DmvicError.apiError(
-        response.error[0].errorText || "Type D certificate issuance failed",
+        response.Error[0].errorText || "Type D certificate issuance failed",
         ERROR_CODES.ISSUANCE_TYPE_D,
         {
-          dmvicErrorCode: response.error[0].errorCode || dmvicCode,
-          originalError: response.error[0],
+          dmvicErrorCode: response.Error[0].errorCode || dmvicCode,
+          originalError: response.Error[0],
         },
       );
     }
@@ -610,14 +625,14 @@ export class DmvicClient implements IDmvicClient {
     );
 
     // Handle DMVIC API errors
-    if (!response.success && response.error && response.error.length > 0) {
-      const dmvicCode = this.parseDmvicError(response.error[0].errorText || "");
+    if (!response.success && response.Error && response.Error.length > 0) {
+      const dmvicCode = this.parseDmvicError(response.Error[0].errorText || "");
       throw DmvicError.apiError(
-        response.error[0].errorText || "Certificate confirmation failed",
+        response.Error[0].errorText || "Certificate confirmation failed",
         ERROR_CODES.CONFIRM_ISSUANCE,
         {
-          dmvicErrorCode: response.error[0].errorCode || dmvicCode,
-          originalError: response.error[0],
+          dmvicErrorCode: response.Error[0].errorCode || dmvicCode,
+          originalError: response.Error[0],
         },
       );
     }
@@ -640,14 +655,14 @@ export class DmvicClient implements IDmvicClient {
     });
 
     // Handle DMVIC API errors
-    if (!response.success && response.error && response.error.length > 0) {
-      const dmvicCode = this.parseDmvicError(response.error[0].errorText || "");
+    if (!response.success && response.Error && response.Error.length > 0) {
+      const dmvicCode = this.parseDmvicError(response.Error[0].errorText || "");
       throw DmvicError.apiError(
-        response.error[0].errorText || "Member company stock retrieval failed",
+        response.Error[0].errorText || "Member company stock retrieval failed",
         ERROR_CODES.MEMBER_COMPANY_STOCK,
         {
-          dmvicErrorCode: response.error[0].errorCode || dmvicCode,
-          originalError: response.error[0],
+          dmvicErrorCode: response.Error[0].errorCode || dmvicCode,
+          originalError: response.Error[0],
         },
       );
     }

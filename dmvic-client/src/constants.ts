@@ -93,11 +93,10 @@ export const ERROR_CODES = {
 // API Endpoints
 export const API_ENDPOINTS = {
   LOGIN: "/V1/Account/Login",
-  GET_CERTIFICATE: "/V4/IntermediaryIntegration/Certificate",
-  CANCEL_CERTIFICATE: "/V4/IntermediaryIntegration/CancelCertificate",
-  VALIDATE_INSURANCE: "/V4/IntermediaryIntegration/ValidateInsurance",
-  VALIDATE_DOUBLE_INSURANCE:
-    "/V4/IntermediaryIntegration/ValidateDoubleInsurance",
+  GET_CERTIFICATE: "/V4/Integration/GetCertificate",
+  CANCEL_CERTIFICATE: "/V4/Integration/CancelCertificate",
+  VALIDATE_INSURANCE: "/V4/Integration/ValidateInsurance",
+  VALIDATE_DOUBLE_INSURANCE: "/V4/Integration/ValidateDoubleInsurance",
   ISSUANCE_TYPE_A: "/V4/IntermediaryIntegration/IssuanceTypeACertificate",
   ISSUANCE_TYPE_B: "/V4/IntermediaryIntegration/IssuanceTypeBCertificate",
   ISSUANCE_TYPE_C: "/V4/IntermediaryIntegration/IssuanceTypeCCertificate",

@@ -11,6 +11,7 @@ export interface CertificateConfig {
 
 export interface LoginResponse {
   token: string;
+  message: string;
   loginUserId: string;
   issueAt: string;
   expires: string;
